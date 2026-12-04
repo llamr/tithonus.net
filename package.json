@@ -1,0 +1,9 @@
+{
+  "name": "tithonus-net",
+  "private": true,
+  "type": "module",
+  "description": "Tools for tithonus.net key 2. The Worker itself has no dependencies.",
+  "devDependencies": {
+    "@noble/post-quantum": "0.7.1"
+  }
+}

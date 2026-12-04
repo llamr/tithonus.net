@@ -1,6 +1,7 @@
 name = "tithonus-net"
 main = "src/index.js"
 compatibility_date = "2025-09-01"
+compatibility_flags = ["webcrypto_modern_algorithms"] # ML-DSA-87 for key 2 (sig2) and the operator's second signature
 account_id = "40778b7d9a384e689a1ae7d176778af7"
 workers_dev = false
 

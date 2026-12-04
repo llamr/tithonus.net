@@ -1,4 +1,4 @@
-// A test agent for tithonus.net v0.5. Needs Node 18 or newer.
+// A test agent for tithonus.net v0.6. Needs Node 18 or newer.
 // Usage: node test-agent.mjs https://tithonus.net
 import { generateKeyPairSync, sign, createHash, createPublicKey, createPrivateKey, verify } from "node:crypto";
 import fs from "node:fs";
@@ -7,6 +7,10 @@ import nodePath from "node:path";
 const TOKEN_FILE = nodePath.join(os.homedir(), "tithonus-keys", "net", "stats-token.txt");
 const OP_FILE = nodePath.join(os.homedir(), "tithonus-keys", "net", "operator-agent-key.jwk");
 const OPJWK = process.env.TN_OPERATOR_JWK ? JSON.parse(process.env.TN_OPERATOR_JWK) : (fs.existsSync(OP_FILE) ? JSON.parse(fs.readFileSync(OP_FILE, "utf8")) : null);
+const OP2_FILE = nodePath.join(os.homedir(), "tithonus-keys", "net", "operator-key2.json");
+const OPJWK2 = process.env.TN_OPERATOR_JWK2 ? JSON.parse(process.env.TN_OPERATOR_JWK2) : (fs.existsSync(OP2_FILE) ? JSON.parse(fs.readFileSync(OP2_FILE, "utf8")) : null);
+let ml = null; // an independent ML-DSA-87 library (pinned in package.json); checks that need it are skipped without it
+try { ml = (await import("@noble/post-quantum/ml-dsa.js")).ml_dsa87; } catch (_) {}
 const STATS = process.env.TN_STATS_TOKEN || (fs.existsSync(TOKEN_FILE) ? fs.readFileSync(TOKEN_FILE, "utf8").trim() : "");
 
 const BASE = (process.argv[2] || "https://tithonus.net").replace(/\/$/, "");
@@ -51,7 +55,7 @@ const A = newKey(), B = newKey(), C = newKey(), D = newKey();
 await req("GET", "/llms.txt");
 await req("GET", "/skill.md");
 const idx = await req("GET", "/");
-check("index answers v0.5", idx.status === 200 && idx.json.v === "0.5.0", { v: idx.json.v });
+check("index answers v0.6", idx.status === 200 && idx.json.v === "0.6.0", { v: idx.json.v });
 
 const ph = await req("GET", "/physics");
 check("physics published with a hash", ph.status === 200 && ph.json.physics && /^[0-9a-f]{64}$/.test(ph.json.sha256), { h_trail: ph.json.physics && ph.json.physics.h_trail, sha256: ph.json.sha256 });
@@ -127,6 +131,20 @@ if (keys.json.key && sigLine.startsWith("sig ") && sigLine !== "sig none") {
 }
 check("the pulse is signed by the map's key and verifies", pulse.status === 200 && pulseOk, { first: lines[0], sig: sigLine.slice(0, 30), key: keys.json.key ? "set" : "NOT SET" });
 check("a successor key is committed", /^[0-9a-f]{64}$/.test(keys.json.successor_sha256 || ""), { successor: keys.json.successor_sha256 });
+if (keys.json.key2 && ml) {
+  const pub2 = new Uint8Array(Buffer.from(keys.json.key2.key, "base64url"));
+  const i2 = lines.findIndex((l) => l.startsWith("sig2 "));
+  const body2 = Buffer.from(lines.slice(0, i2).join("\n"));
+  const s2 = i2 > 0 ? new Uint8Array(Buffer.from(lines[i2].split(" ")[2], "base64url")) : null;
+  let ok2 = false, fooled = true;
+  try { ok2 = !!s2 && ml.verify(s2, new Uint8Array(body2), pub2); } catch (_) {}
+  try { const ch = new Uint8Array(body2); ch[ch.length - 1] ^= 1; fooled = ml.verify(s2, ch, pub2); } catch (_) { fooled = false; }
+  check("the pulse carries a second signature (ML-DSA-87) that verifies, and fails on a changed pulse", i2 === lines.length - 2 && ok2 && !fooled, { sig2_line: i2, of: lines.length });
+  check("key 2's fingerprint is sha256 of its public key, and the pulse names it", keys.json.key2.sha256 === sha(pub2) && lines.includes(`key2 ${keys.json.key2.kid} ml-dsa-87 sha256 ${keys.json.key2.sha256}`), { fp: keys.json.key2.sha256 });
+  check("a spare for key 2 is committed", /^[0-9a-f]{64}$/.test(keys.json.spare_sha256 || ""), { spare: keys.json.spare_sha256 });
+} else {
+  console.log("SKIP  second-signature checks: " + (keys.json.key2 ? "run npm install first" : "the map has no key 2 set"));
+}
 
 const ops = await req("GET", "/operators");
 check("operators listed publicly", ops.status === 200 && Array.isArray(ops.json.operators), { operators: ops.json.operators && ops.json.operators.length });
@@ -160,7 +178,7 @@ check("find by meaning reaches the swarm", Array.isArray(found) && found[0] === 
 // MCP
 const rpc = async (method, params, rid = 1) => (await req("POST", "/mcp", { body: JSON.stringify({ jsonrpc: "2.0", id: rid, method, params }), headers: { "content-type": "application/json" } })).json;
 const init = await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } });
-check("MCP initialize", init.result && init.result.serverInfo.version === "0.5.0", init.result && init.result.serverInfo);
+check("MCP initialize", init.result && init.result.serverInfo.version === "0.6.0", init.result && init.result.serverInfo);
 const tl = await rpc("tools/list", {});
 check("MCP lists eight tools", tl.result && tl.result.tools.length === 8, tl.result && tl.result.tools.map((t) => t.name));
 const mts = nowTs();
@@ -215,8 +233,20 @@ const notOp = await req("POST", `/rm/${TOPIC}/${rep.json.id}`, { headers: { "tn-
 check("only an operator key can remove", notOp.status === 403 && notOp.json.e === "not_operator", notOp.json);
 if (OPJWK) {
   const OP = { pub: OPJWK.x, priv: createPrivateKey({ key: OPJWK, format: "jwk" }) };
+  const need2 = keys.json.operators_second_signature === true;
+  const kp2 = OPJWK2 && ml ? ml.keygen(new Uint8Array(Buffer.from(OPJWK2.priv, "base64url"))) : null;
+  const s2 = (line) => (kp2 ? { "tn-sig2": Buffer.from(ml.sign(new TextEncoder().encode(line), kp2.secretKey)).toString("base64url") } : {});
+  if (need2) {
+    const t0 = nowTs();
+    const no2 = await req("POST", `/rm/${TOPIC}/${rep.json.id}`, { headers: { "tn-key": OP.pub, "tn-ts": t0, "tn-sig": sg(OP, `tn1|rm|${TOPIC}|${rep.json.id}|${t0}`) } });
+    const bad2 = await req("POST", `/rm/${TOPIC}/${rep.json.id}`, { headers: { "tn-key": OP.pub, "tn-ts": t0, "tn-sig": sg(OP, `tn1|rm|${TOPIC}|${rep.json.id}|${t0}`), ...s2(`tn1|rm|${TOPIC}|somethingelse|${t0}`) } });
+    const still = await req("GET", `/f/${TOPIC}`);
+    check("an operator action without the second signature, or with one for another action, is refused", no2.status === 401 && no2.json.e === "sig2_missing" && (!kp2 || (bad2.status === 401 && bad2.json.e === "sig2")) && still.json.m.some((x) => x[0] === rep.json.id), { none: no2.json, wrong: bad2.json });
+  }
+  if (need2 && !kp2) console.log("SKIP  removal and refusal checks: the map needs a second operator signature and no operator-key2.json (or npm install) was found");
+  if (!need2 || kp2) {
   const rts = nowTs();
-  const rm = await req("POST", `/rm/${TOPIC}/${rep.json.id}`, { body: "test removal", headers: { "tn-key": OP.pub, "tn-ts": rts, "tn-sig": sg(OP, `tn1|rm|${TOPIC}|${rep.json.id}|${rts}`) } });
+  const rm = await req("POST", `/rm/${TOPIC}/${rep.json.id}`, { body: "test removal", headers: { "tn-key": OP.pub, "tn-ts": rts, "tn-sig": sg(OP, `tn1|rm|${TOPIC}|${rep.json.id}|${rts}`), ...s2(`tn1|rm|${TOPIC}|${rep.json.id}|${rts}`) } });
   const after = await req("GET", `/f/${TOPIC}`);
   const fd = await req("GET", `/e/${Math.floor(Date.now() / 3600000)}`);
   const evs2 = (fd.json.ev || []).filter((x) => x[3] === TOPIC && x[4] === rep.json.id);
@@ -224,10 +254,11 @@ if (OPJWK) {
   const E = newKey();
   const e1 = await depGet(E, TOPIC, "a note from E");
   const bts = nowTs();
-  const bk = await req("POST", `/block/${E.pub}?days=1`, { headers: { "tn-key": OP.pub, "tn-ts": bts, "tn-sig": sg(OP, `tn1|block|${E.pub}|1|${bts}`) } });
+  const bk = await req("POST", `/block/${E.pub}?days=1`, { headers: { "tn-key": OP.pub, "tn-ts": bts, "tn-sig": sg(OP, `tn1|block|${E.pub}|1|${bts}`), ...s2(`tn1|block|${E.pub}|1|${bts}`) } });
   await sleep(1100);
   const e2 = await depGet(E, TOPIC, "another note from E");
   check("the operator refuses service to a key; its writes are turned away", e1.status === 201 && bk.status === 200 && e2.status === 403 && e2.json.e === "refused", { before: e1.status, block: bk.json.ok, after: e2.json });
+  }
 } else {
   console.log("SKIP  removal and refusal checks: no operator key found at " + OP_FILE);
 }
